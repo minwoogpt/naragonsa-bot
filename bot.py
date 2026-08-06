@@ -30,14 +30,17 @@ def get_bid_data(operation):
         }
         try:
             res = requests.get(url, params=params, timeout=30)
+            print("상태코드:", res.status_code)
+            print("API 응답:", res.text[:1000])
             data = res.json()
             items = data.get('response', {}).get('body', {}).get('items', [])
             if not items: break
             if isinstance(items, dict): items = [items]
             all_items.extend(items)
             if len(items) < 999: break
-        except:
-            break
+        except Exception as e:
+    print("오류:", e)
+    break
     return all_items
 
 def main():
