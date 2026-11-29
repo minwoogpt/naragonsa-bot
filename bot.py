@@ -179,6 +179,8 @@ def main():
                     f"🏢 {it.get('ntceInsttNm') or '기관명없음'}\n"
                     f"💰 {money_line(it)}\n"
                     f"📌 지역: {region}\n"
+                    + (f"🚧 현장: {it['cnstrtsiteRgnNm']}\n" if it.get("cnstrtsiteRgnNm") else "")
+                    +
                     f"📅 게시: {it.get('bidNtceDt') or '미상'}\n"
                     f"⏳ 마감: {close or '미상'}\n"
                     f"🔗 {it.get('bidNtceDtlUrl') or it.get('bidNtceUrl') or '#'}"
