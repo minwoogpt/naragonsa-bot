@@ -1,5 +1,6 @@
 import os
 import sys
+import time
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
@@ -16,7 +17,7 @@ KEYWORDS = ["창호", "유리", "샷시", "창문", "창틀", "방충망"]
 REGIONS = ["부산", "대구", "경상", "경남", "경북", "김해"]
 
 LOOKBACK_DAYS = 2
-ROWS = 999
+ROWS = 300   # 한 번에 너무 많이 요청하면 시간 초과가 잘 나서 줄임
 
 # 명세서(OpenAPI 활용가이드 1.3) 기준 서비스 주소: BidPublicInfoService02
 BASE = "https://apis.data.go.kr/1230000/ad/BidPublicInfoService02"
@@ -55,6 +56,18 @@ def extract_items(body):
     return [i["item"] if isinstance(i, dict) and "item" in i else i for i in items]
 
 
+def http_get(url, params, tries=4):
+    """시간 초과/연결 오류는 재시도 (공공데이터포털은 응답이 느리거나 끊기는 일이 잦음)"""
+    last = None
+    for i in range(tries):
+        try:
+            return requests.get(url, params=params, timeout=(10, 90))
+        except (requests.Timeout, requests.ConnectionError) as e:
+            last = e
+            time.sleep(5 * (i + 1))
+    raise RuntimeError(f"{url.rsplit('/', 1)[-1]} 접속 실패(재시도 {tries}회): {type(last).__name__}")
+
+
 def fetch_all(operation, start, end, rows=ROWS):
     all_items = []
     for page in range(1, 101):
@@ -63,7 +76,7 @@ def fetch_all(operation, start, end, rows=ROWS):
             "pageNo": str(page), "inqryDiv": "1",
             "inqryBgnDt": start, "inqryEndDt": end,
         }
-        res = requests.get(f"{BASE}/{operation}", params=params, timeout=30)
+        res = http_get(f"{BASE}/{operation}", params)
         if res.status_code != 200:
             # 주소(키 포함)는 숨기고 오퍼레이션명과 서버 응답만 보여줌
             raise RuntimeError(f"{operation} HTTP {res.status_code}: {res.text[:200]}")
