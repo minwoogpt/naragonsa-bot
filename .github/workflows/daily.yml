@@ -6,6 +6,9 @@ on:
     - cron: '0 0,6 * * 1-5'
   workflow_dispatch:
 
+permissions:
+  actions: write   # 스케줄 자동 꺼짐 방지(keepalive)용
+
 jobs:
   run:
     runs-on: ubuntu-latest
@@ -20,3 +23,8 @@ jobs:
           DATA_API_KEY: ${{ secrets.DATA_API_KEY }}
           TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+      - name: Keepalive (60일 비활성 자동 꺼짐 방지)
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow enable "bid-alert" || true
