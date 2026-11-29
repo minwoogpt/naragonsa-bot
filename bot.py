@@ -25,7 +25,7 @@ TARGETS = {
     "공사": "getBidPblancListInfoCnstwk02",
 }
 # 참가가능지역 조회 오퍼레이션 (명세서상 이름에 02가 붙지 않음)
-REGION_OP = "getBidPblancListInfoPrtcptPsblRgn"
+REGION_OPS = ["getBidPblancListInfoPrtcptPsblRgn02", "getBidPblancListInfoPrtcptPsblRgn"]
 ICONS = {"물품": "🛒 [물품]", "공사": "🏗️ [공사]"}
 
 
@@ -55,16 +55,18 @@ def extract_items(body):
     return [i["item"] if isinstance(i, dict) and "item" in i else i for i in items]
 
 
-def fetch_all(operation, start, end):
+def fetch_all(operation, start, end, rows=ROWS):
     all_items = []
-    for page in range(1, 21):
+    for page in range(1, 101):
         params = {
-            "serviceKey": API_KEY, "type": "json", "numOfRows": str(ROWS),
+            "serviceKey": API_KEY, "type": "json", "numOfRows": str(rows),
             "pageNo": str(page), "inqryDiv": "1",
             "inqryBgnDt": start, "inqryEndDt": end,
         }
         res = requests.get(f"{BASE}/{operation}", params=params, timeout=30)
-        res.raise_for_status()
+        if res.status_code != 200:
+            # 주소(키 포함)는 숨기고 오퍼레이션명과 서버 응답만 보여줌
+            raise RuntimeError(f"{operation} HTTP {res.status_code}: {res.text[:200]}")
         try:
             data = res.json()
         except ValueError:
@@ -79,20 +81,28 @@ def fetch_all(operation, start, end):
         items = extract_items(body)
         all_items.extend(items)
         total = int(body.get("totalCount", 0) or 0)
-        if not items or page * ROWS >= total:
+        if not items or page * rows >= total:
             break
     return all_items
 
 
 def load_regions(start, end):
     """{(공고번호, 차수): [참가가능지역명, ...]}  - 기간 내 전체를 한 번에 조회"""
-    regions = {}
-    for r in fetch_all(REGION_OP, start, end):
-        key = (r.get("bidNtceNo"), r.get("bidNtceOrd"))
-        name = r.get("prtcptPsblRgnNm")
-        if name:
-            regions.setdefault(key, []).append(name)
-    return regions
+    errors = []
+    for op in REGION_OPS:
+        try:
+            rows = fetch_all(op, start, end, rows=100)
+        except RuntimeError as e:
+            errors.append(str(e))
+            continue
+        regions = {}
+        for r in rows:
+            key = (r.get("bidNtceNo"), r.get("bidNtceOrd"))
+            name = r.get("prtcptPsblRgnNm")
+            if name:
+                regions.setdefault(key, []).append(name)
+        return regions, None
+    return None, " | ".join(errors)
 
 
 def region_ok(names):
@@ -131,7 +141,10 @@ def main():
     total_count = 0
 
     try:
-        regions = load_regions(start, end)
+        regions, region_err = load_regions(start, end)
+        if regions is None:
+            send_telegram(f"⚠️ 지역 조회 실패 - 이번 알림은 지역 필터 없이 전송합니다.\n{region_err}")
+            regions = {}
         for cat, op in TARGETS.items():
             items = fetch_all(op, start, end)
             total_count += len(items)
