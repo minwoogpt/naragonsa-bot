@@ -2,8 +2,8 @@ name: bid-alert
 
 on:
   schedule:
-    # UTC 기준. 한국시간 평일(월~금) 09:00, 15:00
-    - cron: '0 0,6 * * 1-5'
+    # UTC 기준. 한국시간 평일(월~금) 18:00 (UTC 09:00)
+    - cron: '0 9 * * 1-5'
   workflow_dispatch:
 
 permissions:
