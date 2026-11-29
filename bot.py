@@ -1,102 +1,150 @@
-import requests
 import os
+import sys
 from datetime import datetime, timedelta
-import xml.etree.ElementTree as ET
+from zoneinfo import ZoneInfo
 
-# 1. 인증 정보
-API_KEY = os.environ['DATA_API_KEY']
-TOKEN = os.environ['TELEGRAM_TOKEN']
-CHAT_ID = os.environ['TELEGRAM_CHAT_ID']
+import requests
 
-# 2. 키워드
-KEYWORDS = ["창호", "유리", "샷시", "창문", "창틀"]
+KST = ZoneInfo("Asia/Seoul")
+
+API_KEY = os.environ["DATA_API_KEY"]
+TOKEN = os.environ["TELEGRAM_TOKEN"]
+CHAT_ID = os.environ["TELEGRAM_CHAT_ID"]
+
+KEYWORDS = ["창호", "유리", "샷시", "창문", "창틀", "방충망"]
+LOOKBACK_DAYS = 2       # 조회 구간
+ROWS = 999
+
+# 허용 지역: 제한지역에 아래 단어가 하나라도 있거나, 지역제한이 없으면(전국) 통과
+REGIONS = ["부산", "대구", "경상", "경남", "경북", "김해"]
+# 응답에서 참가가능지역이 들어있는 필드 후보 (API 버전에 따라 이름이 다를 수 있어 여러 개 확인)
+REGION_FIELDS = ["prtcptPsblRgnNm", "prtcptLmtRgnNm", "rgnLmtNm", "ntceInsttRgnNm"]
+ICONS = {"물품": "🛒 [물품]", "공사": "🏗️ [공사]"}
+DEBUG = os.environ.get("DEBUG") == "1"
+
+BASE = "https://apis.data.go.kr/1230000/ad/BidPublicInfoService"
+TARGETS = {
+    "물품": "getBidPblancListInfoThng",
+    "공사": "getBidPblancListInfoCnstwk",
+}
+
 
 def send_telegram(text):
     url = f"https://api.telegram.org/bot{TOKEN}/sendMessage"
-    requests.post(url, data={'chat_id': CHAT_ID, 'text': text[:4000]})
+    r = requests.post(url, data={"chat_id": CHAT_ID, "text": text}, timeout=30)
+    r.raise_for_status()
 
-def get_bid_data(operation):
+
+def send_chunks(header, blocks, limit=3500):
+    """텔레그램 4096자 제한 때문에 잘리지 않도록 나눠서 전송"""
+    buf = header
+    for b in blocks:
+        if len(buf) + len(b) + 2 > limit:
+            send_telegram(buf)
+            buf = ""
+        buf += ("\n\n" if buf else "") + b
+    if buf:
+        send_telegram(buf)
+
+
+def extract_items(body):
+    items = body.get("items") or []
+    if isinstance(items, dict):
+        items = items.get("item", [])
+    if isinstance(items, dict):
+        items = [items]
+    # 일부 응답은 [{"item": {...}}] 형태
+    return [i["item"] if isinstance(i, dict) and "item" in i else i for i in items]
+
+
+def get_bid_data(operation, start, end):
     all_items = []
-    now = datetime.utcnow() + timedelta(hours=9)
-    start_date = (now - timedelta(days=2)).strftime('%Y%m%d') + "0000"
-    end_date = now.strftime('%Y%m%d') + "2359"
-    
     for page in range(1, 11):
-        url = f"http://apis.data.go.kr/1230000/ad/BidPublicInfoService/{operation}"
         params = {
-            'serviceKey': API_KEY, 'type': 'json', 'numOfRows': '999',
-            'pageNo': str(page), 'inqryDiv': '1', 
-            'inqryBgnDt': start_date, 'inqryEndDt': end_date
+            "serviceKey": API_KEY, "type": "json", "numOfRows": str(ROWS),
+            "pageNo": str(page), "inqryDiv": "1",
+            "inqryBgnDt": start, "inqryEndDt": end,
         }
+        res = requests.get(f"{BASE}/{operation}", params=params, timeout=30)
+        res.raise_for_status()
         try:
-            res = requests.get(url, params=params, timeout=30)
-            print("상태코드:", res.status_code)
-            print("API 응답:", res.text[:1000])
-
             data = res.json()
-            items = data.get('response', {}).get('body', {}).get('items', [])
-            if not items:
-                break
-            if isinstance(items, dict):
-                items = [items]
-            all_items.extend(items)
-            if len(items) < 999:
-                break
+        except ValueError:
+            # 인증키 오류 등은 type=json이어도 XML로 내려옴
+            raise RuntimeError(f"{operation} JSON 아님: {res.text[:200]}")
 
-        except Exception as e:
-            print("오류:", e)
+        resp = data.get("response", {})
+        code = resp.get("header", {}).get("resultCode")
+        if code != "00":
+            raise RuntimeError(f"{operation} 오류 {code}: {resp.get('header', {}).get('resultMsg')}")
+
+        body = resp.get("body", {})
+        items = extract_items(body)
+        all_items.extend(items)
+        total = int(body.get("totalCount", 0) or 0)
+        if not items or page * ROWS >= total:
             break
-
     return all_items
 
+
+def region_ok(it):
+    """(통과 여부, 표시용 지역문구)"""
+    text = ", ".join(str(it[f]) for f in REGION_FIELDS[:3] if it.get(f))
+    if not text or "전국" in text:
+        return True, "전국/제한없음"
+    return any(r in text for r in REGIONS), text
+
+
 def main():
-    # 물품과 공사만 딱 뒤집니다.
-    search_targets = {
-        "물품": "getBidPblancListInfoThng",
-        "공사": "getBidPblancListInfoCnstwk"
-    }
-    
+    now = datetime.now(KST)
+    today = now.strftime("%Y-%m-%d")
+    start = (now - timedelta(days=LOOKBACK_DAYS)).strftime("%Y%m%d") + "0000"
+    end = now.strftime("%Y%m%d") + "2359"
+
     found = []
-    seen_ids = set()
     total_count = 0
-    
-    for cat_name, operation in search_targets.items():
-        items = get_bid_data(operation)
-        total_count += len(items)
-        
-        for item in items:
-            title = item.get('bidNtceNm', '')
-            bid_no = item.get('bidNtceNo', '')
-            
-            if title and any(key in title for key in KEYWORDS):
-                if bid_no not in seen_ids:
-                    # 지역 대신 '기관명'을 강조합니다. (이게 훨씬 정확합니다)
-                    buyer = item.get('ntceInsttNm') or "기관명없음"
-                    
-                    # 날짜 정보
-                    pub_date = item.get('ntcePblshDt') or item.get('bidNtceDt') or "날짜미상"
-                    end_date = item.get('bidClseDt') or "마감미상"
-                    link = item.get('bidNtceDtlUrl', '#')
 
-                    # 깔끔하게 정리된 메시지
-                    msg_unit = (
-                        f"📍 [{cat_name}] {title}\n"
-                        f"🏢 기관: {buyer}\n"
-                        f"📅 게시: {pub_date}\n"
-                        f"⏳ 마감: {end_date}\n"
-                        f"🔗 {link}"
-                    )
-                    found.append(msg_unit)
-                    seen_ids.add(bid_no)
+    try:
+        for cat, op in TARGETS.items():
+            items = get_bid_data(op, start, end)
+            total_count += len(items)
+            for it in items:
+                title = it.get("bidNtceNm", "")
+                if not title or not any(k in title for k in KEYWORDS):
+                    continue
 
-    now_str = (datetime.utcnow() + timedelta(hours=9)).strftime('%Y-%m-%d %H:%M')
-    
+                if DEBUG and not found:
+                    print(sorted(it.keys()))
+                    print({f: it.get(f) for f in REGION_FIELDS})
+
+                ok, region = region_ok(it)
+                if not ok:
+                    continue
+
+                close = it.get("bidClseDt") or ""
+                if close and close[:10] < today:      # 이미 마감된 공고 제외
+                    continue
+
+                found.append(
+                    f"{ICONS[cat]} {title}\n"
+                    f"🏢 {it.get('ntceInsttNm') or '기관명없음'}\n"
+                    f"📌 지역: {region}\n"
+                    f"📅 게시: {it.get('bidNtceDt') or '미상'}\n"
+                    f"⏳ 마감: {close or '미상'}\n"
+                    f"🔗 {it.get('bidNtceDtlUrl') or it.get('bidNtceUrl') or '#'}"
+                )
+    except Exception as e:
+        # 오류를 '공고 없음'으로 착각하지 않도록 따로 알림
+        send_telegram(f"⚠️ 나라장터 봇 오류\n{e}")
+        sys.exit(1)
+
+    found.sort(key=lambda x: not x.startswith("🛒"))   # 물품 먼저, 공사 다음
     if found:
-        message = f"✅ {now_str} 창호/유리 알림\n(3일간 {total_count}건 중 {len(found)}건 발견)\n\n" + "\n\n".join(found)
-        send_telegram(message)
+        header = f"✅ {now:%Y-%m-%d %H:%M} 창호/유리 공고 {len(found)}건 (조회 {total_count}건)"
+        send_chunks(header, found)
     else:
-        message = f"🔍 {now_str} 확인 완료\n새로운 공고가 없습니다."
-        send_telegram(message)
+        send_telegram(f"🔍 {now:%Y-%m-%d %H:%M} 확인 완료\n진행 중인 해당 공고가 없습니다.")
+
 
 if __name__ == "__main__":
     main()
